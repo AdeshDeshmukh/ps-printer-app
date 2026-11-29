@@ -90,3 +90,58 @@ jobs:
           grep -aF '@PJL SET HOLDTYPE=PRIVATE' "$work/output.ps"
           grep -aF '@PJL SET HOLDKEY=1042' "$work/output.ps"
           CHECK
+
+      - name: Verify Foomatic PostScript models and filter
+        run: |
+          awk 'NF && seen[$1]++ { print "Duplicate driver ID:", $1; duplicate=1 }
+               END { exit duplicate }' hp-drivers.txt
+          for model in \
+            'oki.*b[ _-]*430([^[:alnum:]]|$)' \
+            'oki.*b[ _-]*440([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*321([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*331([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*531([^[:alnum:]]|$)' \
+            'nrg[^;]*;mdl:im[ _-]*370;' \
+            'nrg[^;]*;mdl:im[ _-]*460;' \
+            'ricoh[^;]*;mdl:im[ _-]*370;' \
+            'ricoh.*im[ _-]*370[ _-]*f[ _-]*jpn' \
+            'ricoh[^;]*;mdl:im[ _-]*460;' \
+            'ricoh[^;]*;mdl:im[ _-]*460[ _-]*ftl;' \
+            'ricoh.*im[ _-]*460[ _-]*f[ _-]*jpn' \
+            'generic[ _-]+ps[ _-]+printer'; do
+            if ! grep -Ei "$model" hp-drivers.txt; then
+              printf 'Missing expected Foomatic model: %s\n' "$model" >&2
+              exit 1
+            fi
+          done
+
+          docker run --rm -i --entrypoint /bin/sh ps-printer-app:test -es <<'CHECK'
+          ppds=/usr/share/ppd/foomatic-supplement
+          filter=/usr/lib/ps-printer-app/filter/foomatic-rip
+          test "$(id -u)" -eq 1001
+          test "$(id -gn)" = lp
+          test -x "$filter"
+          test "$(find "$ppds" -type f -name '*.ppd' | wc -l)" -eq 13
+          export PPD="$ppds/Ricoh/PS/Generic_PS_Printer.ppd"
+          for option in StapleLocation RIPunch Booklet LockedPrintPassword; do
+            grep -F "*OpenUI *$option/" "$PPD"
+          done
+
+          work=$(mktemp -d)
+          trap 'rm -f "$work/input.ps" "$work/output.ps" && rmdir "$work"' EXIT
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%EndComments
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-FOOMATIC-SMOKE) show
+          showpage
+          %%Trailer
+          %%EOF
+          POSTSCRIPT
+          "$filter" 1 test-user ps43-foomatic-test 1 'PageSize=A4' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-FOOMATIC-SMOKE' "$work/output.ps"
+          grep -aF '%%Title: (ps43-foomatic-test)' "$work/output.ps"
+          CHECK
