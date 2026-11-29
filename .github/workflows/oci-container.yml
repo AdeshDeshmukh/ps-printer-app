@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feature/cloud-native-oci
+      - test/oci-backend-smoke
       - master
   pull_request:
     branches:
