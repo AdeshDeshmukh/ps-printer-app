@@ -1,0 +1,123 @@
+name: Validate PostScript upstream OCI action
+
+on:
+  push:
+    branches: [test/postscript-upstream-oci]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.repository == 'AdeshDeshmukh/ps-printer-app'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the PostScript caller candidate
+        uses: actions/checkout@v4
+        with:
+          ref: 5618b62697d5a72e2931d9720102f090079eb30c
+          persist-credentials: false
+
+      - name: Build and smoke-test the PostScript image
+        id: oci
+        uses: OpenPrinting/pappl-retrofit/.github/actions/oci-build-smoke@b1e4a4e72a52506ba94b42a09f157d2596f5b328
+        with:
+          image-tag: ps-printer-app:test
+          hostname: ps-smoke
+
+      - name: Verify HP PostScript drivers and hpps
+        env:
+          IMAGE_ID: ${{ steps.oci.outputs.image-id }}
+        run: |
+          docker run --rm "$IMAGE_ID" drivers > hp-drivers.txt
+          grep -Ei 'laserjet.*e[ _-]*78528' hp-drivers.txt
+          grep -Ei 'page[ _-]*wide.*4600' hp-drivers.txt
+          grep -Ei 'design[ _-]*jet.*t[ _-]*1300.*(postscript|ps)' hp-drivers.txt
+          docker run --rm -i --entrypoint /bin/sh "$IMAGE_ID" -es <<'CHECK'
+          filter=/usr/lib/ps-printer-app/filter/hpps
+          test "$(id -u)" -eq 1001
+          test "$(id -gn)" = lp
+          test -x "$filter"
+          libraries=$(ldd "$filter")
+          printf '%s\n' "$libraries"
+          printf '%s\n' "$libraries" | grep -F 'libcups.so.2 => /'
+          if printf '%s\n' "$libraries" | grep -F 'not found'; then
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          trap 'rm -f "$work/input.ps" "$work/output.ps" && rmdir "$work"' EXIT
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-HPPS-SMOKE) show
+          showpage
+          %%EOF
+          POSTSCRIPT
+          export PPD=/usr/share/ppd/hplip-ps/hp-color_laserjet_mfp_e78528-ps.ppd
+          "$filter" 1 test-user test-job 1 \
+            'PageSize=A4 HPPinPrnt=True HPFIDigit=1 HPSEDigit=0 HPTHDigit=4 HPFTDigit=2' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-HPPS-SMOKE' "$work/output.ps"
+          grep -aF '@PJL SET HOLDTYPE=PRIVATE' "$work/output.ps"
+          grep -aF '@PJL SET HOLDKEY=1042' "$work/output.ps"
+          CHECK
+
+      - name: Verify Foomatic PostScript models and filter
+        env:
+          IMAGE_ID: ${{ steps.oci.outputs.image-id }}
+        run: |
+          awk 'NF && seen[$1]++ { print "Duplicate driver ID:", $1; duplicate=1 }
+               END { exit duplicate }' hp-drivers.txt
+          for model in \
+            'oki.*b[ _-]*430([^[:alnum:]]|$)' \
+            'oki.*b[ _-]*440([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*321([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*331([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*531([^[:alnum:]]|$)' \
+            'nrg[^;]*;mdl:im[ _-]*370;' \
+            'nrg[^;]*;mdl:im[ _-]*460;' \
+            'ricoh[^;]*;mdl:im[ _-]*370;' \
+            'ricoh.*im[ _-]*370[ _-]*f[ _-]*jpn' \
+            'ricoh[^;]*;mdl:im[ _-]*460;' \
+            'ricoh[^;]*;mdl:im[ _-]*460[ _-]*ftl;' \
+            'ricoh.*im[ _-]*460[ _-]*f[ _-]*jpn' \
+            'generic[ _-]+ps[ _-]+printer'; do
+            if ! grep -Ei "$model" hp-drivers.txt; then
+              printf 'Missing expected Foomatic model: %s\n' "$model" >&2
+              exit 1
+            fi
+          done
+
+          docker run --rm -i --entrypoint /bin/sh "$IMAGE_ID" -es <<'CHECK'
+          ppds=/usr/share/ppd/foomatic-supplement
+          filter=/usr/lib/ps-printer-app/filter/foomatic-rip
+          test "$(id -u)" -eq 1001
+          test "$(id -gn)" = lp
+          test -x "$filter"
+          test "$(find "$ppds" -type f -name '*.ppd' | wc -l)" -eq 13
+          export PPD="$ppds/Ricoh/PS/Generic_PS_Printer.ppd"
+          for option in StapleLocation RIPunch Booklet LockedPrintPassword; do
+            grep -F "*OpenUI *$option/" "$PPD"
+          done
+
+          work=$(mktemp -d)
+          trap 'rm -f "$work/input.ps" "$work/output.ps" && rmdir "$work"' EXIT
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%EndComments
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-FOOMATIC-SMOKE) show
+          showpage
+          %%Trailer
+          %%EOF
+          POSTSCRIPT
+          "$filter" 1 test-user ps43-foomatic-test 1 'PageSize=A4' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-FOOMATIC-SMOKE' "$work/output.ps"
+          grep -aF '%%Title: (ps43-foomatic-test)' "$work/output.ps"
+          CHECK
