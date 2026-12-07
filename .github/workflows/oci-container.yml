@@ -2,52 +2,137 @@ name: OCI Container Build and Smoke Test
 
 on:
   push:
-    branches:
-      - feature/cloud-native-oci
-      - master
-  pull_request:
-    branches:
-      - master
-  workflow_dispatch:
+    branches: [test/shared-oci-workflow]
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
     name: Build OCI Image & Smoke Test
+    if: github.repository == 'AdeshDeshmukh/ps-printer-app'
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build OCI Container Image
-        uses: docker/build-push-action@v5
         with:
-          context: .
-          file: ./Containerfile
-          tags: ps-printer-app:test
-          load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Smoke Test OCI Container
+      - name: Prepare the baseline app source
+        id: source
+        shell: bash
+        env:
+          BASELINE: f4ec99e6c32accde74c797bf0b46320dbe88be32
         run: |
-          host=ps-smoke
-          docker run -d --name ps-test -p 8000:8000 ps-printer-app:test \
-            -o "server-hostname=$host" -o server-port=8000 -o log-file=- server
-          cleanup() {
-            docker logs ps-test || true
-            docker rm -f ps-test >/dev/null || true
-          }
-          trap cleanup EXIT
-          sleep 5
+          source_dir=$(mktemp -d "$RUNNER_TEMP/oci-source.XXXXXX")
+          git merge-base --is-ancestor "$BASELINE" HEAD
+          git archive "$BASELINE" | tar -xf - -C "$source_dir"
+          printf 'source=%s\n' "$BASELINE"
+          printf 'path=%s\n' "$source_dir" >> "$GITHUB_OUTPUT"
 
-          for request in 1 2; do
-            status=$(curl --silent --show-error --max-time 15 \
-              --noproxy "$host" --resolve "$host:8000:127.0.0.1" \
-              --output /dev/null --write-out '%{http_code}' "http://$host:8000/")
-            printf 'GET %s via published port: HTTP %s\n' "$request" "$status"
-            test "$status" = 200
+      - name: Build and check startup
+        id: oci
+        uses: AdeshDeshmukh/pappl-retrofit/.github/actions/oci-build-smoke@026106c677b94c83829c75dd7b4b93e1318c882d
+        with:
+          context: ${{ steps.source.outputs.path }}
+          image-tag: ps-printer-app:test
+          hostname: ps-smoke
+
+      - name: Verify HP PostScript drivers and hpps
+        env:
+          IMAGE_ID: ${{ steps.oci.outputs.image-id }}
+        run: |
+          docker run --rm "$IMAGE_ID" drivers > hp-drivers.txt
+          grep -Ei 'laserjet.*e[ _-]*78528' hp-drivers.txt
+          grep -Ei 'page[ _-]*wide.*4600' hp-drivers.txt
+          grep -Ei 'design[ _-]*jet.*t[ _-]*1300.*(postscript|ps)' hp-drivers.txt
+          docker run --rm -i --entrypoint /bin/sh "$IMAGE_ID" -es <<'CHECK'
+          filter=/usr/lib/ps-printer-app/filter/hpps
+          test "$(id -u)" -eq 1001
+          test "$(id -gn)" = lp
+          test -x "$filter"
+          libraries=$(ldd "$filter")
+          printf '%s\n' "$libraries"
+          printf '%s\n' "$libraries" | grep -F 'libcups.so.2 => /'
+          if printf '%s\n' "$libraries" | grep -F 'not found'; then
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          trap 'rm -f "$work/input.ps" "$work/output.ps" && rmdir "$work"' EXIT
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-HPPS-SMOKE) show
+          showpage
+          %%EOF
+          POSTSCRIPT
+          export PPD=/usr/share/ppd/hplip-ps/hp-color_laserjet_mfp_e78528-ps.ppd
+          "$filter" 1 test-user test-job 1 \
+            'PageSize=A4 HPPinPrnt=True HPFIDigit=1 HPSEDigit=0 HPTHDigit=4 HPFTDigit=2' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-HPPS-SMOKE' "$work/output.ps"
+          grep -aF '@PJL SET HOLDTYPE=PRIVATE' "$work/output.ps"
+          grep -aF '@PJL SET HOLDKEY=1042' "$work/output.ps"
+          CHECK
+
+      - name: Verify Foomatic PostScript models and filter
+        env:
+          IMAGE_ID: ${{ steps.oci.outputs.image-id }}
+        run: |
+          awk 'NF && seen[$1]++ { print "Duplicate driver ID:", $1; duplicate=1 }
+               END { exit duplicate }' hp-drivers.txt
+          for model in \
+            'oki.*b[ _-]*430([^[:alnum:]]|$)' \
+            'oki.*b[ _-]*440([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*321([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*331([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*531([^[:alnum:]]|$)' \
+            'nrg[^;]*;mdl:im[ _-]*370;' \
+            'nrg[^;]*;mdl:im[ _-]*460;' \
+            'ricoh[^;]*;mdl:im[ _-]*370;' \
+            'ricoh.*im[ _-]*370[ _-]*f[ _-]*jpn' \
+            'ricoh[^;]*;mdl:im[ _-]*460;' \
+            'ricoh[^;]*;mdl:im[ _-]*460[ _-]*ftl;' \
+            'ricoh.*im[ _-]*460[ _-]*f[ _-]*jpn' \
+            'generic[ _-]+ps[ _-]+printer'; do
+            if ! grep -Ei "$model" hp-drivers.txt; then
+              printf 'Missing expected Foomatic model: %s\n' "$model" >&2
+              exit 1
+            fi
           done
+
+          docker run --rm -i --entrypoint /bin/sh "$IMAGE_ID" -es <<'CHECK'
+          ppds=/usr/share/ppd/foomatic-supplement
+          filter=/usr/lib/ps-printer-app/filter/foomatic-rip
+          test "$(id -u)" -eq 1001
+          test "$(id -gn)" = lp
+          test -x "$filter"
+          test "$(find "$ppds" -type f -name '*.ppd' | wc -l)" -eq 13
+          export PPD="$ppds/Ricoh/PS/Generic_PS_Printer.ppd"
+          for option in StapleLocation RIPunch Booklet LockedPrintPassword; do
+            grep -F "*OpenUI *$option/" "$PPD"
+          done
+
+          work=$(mktemp -d)
+          trap 'rm -f "$work/input.ps" "$work/output.ps" && rmdir "$work"' EXIT
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%EndComments
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-FOOMATIC-SMOKE) show
+          showpage
+          %%Trailer
+          %%EOF
+          POSTSCRIPT
+          "$filter" 1 test-user ps43-foomatic-test 1 'PageSize=A4' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-FOOMATIC-SMOKE' "$work/output.ps"
+          grep -aF '%%Title: (ps43-foomatic-test)' "$work/output.ps"
+          CHECK
