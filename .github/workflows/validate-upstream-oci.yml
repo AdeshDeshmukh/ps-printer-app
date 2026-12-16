@@ -237,16 +237,26 @@ jobs:
             if [ "$dir" != /var/run/ps-printer-app ]; then
               case "$2" in
                 seed) printf 'old\n' > "$dir/.ps43-marker" ;;
-                upgrade) test "$(cat "$dir/.ps43-marker")" = old ;;
+                upgrade|unmigrated) test "$(cat "$dir/.ps43-marker")" = old ;;
               esac
             fi
             if ! current=$(mktemp "$dir/.ps43.XXXXXX" 2>&1); then
               printf 'Write failed (%s, UID %s, %s): %s\n' "$2" "$1" "$dir" "$current" >&2
-              # Only the original image under the alternate UID is diagnostic.
+              # Confirm the three known old-mode failures only in the control.
+              if [ "$2" = unmigrated ] && [ "$dir" != /var/run/ps-printer-app ]; then
+                test "$(stat -c '%u:%g:%a' "$dir")" = "1001:$(id -g printer-app):755"
+                case "$current" in
+                  *"Permission denied"*) continue ;;
+                esac
+              fi
               case "$2:$current" in
                 baseline:*"Permission denied"*) continue ;;
                 *) failed=1; continue ;;
               esac
+            fi
+            if [ "$2" = unmigrated ] && [ "$dir" != /var/run/ps-printer-app ]; then
+              echo "Old volume unexpectedly writable. Review the control." >&2
+              exit 1
             fi
             next=$(mktemp "$dir/.ps43.XXXXXX")
             printf '%s\n' first > "$current"
@@ -277,7 +287,7 @@ jobs:
           mounted_probe "$CANDIDATE" 1001 fresh "${volumes[new_data]}" "${volumes[new_spool]}"
           echo '- Fresh candidate volumes and tmpfs passed for both users.' >> "$GITHUB_STEP_SUMMARY"
 
-          echo '- Testing copies of populated baseline volumes. A write failure here blocks upgrade support.' >> "$GITHUB_STEP_SUMMARY"
+          echo '- Checking the known 0755 failure, then requiring writes after migration.' >> "$GITHUB_STEP_SUMMARY"
           # Copy only this run's fixtures, retaining the earlier directory modes.
           copy_volume() {
             docker run --rm -i --network none --user 0:0 \
@@ -289,9 +299,43 @@ jobs:
           }
           copy_volume "${volumes[old_data]}" "${volumes[copy_data]}"
           copy_volume "${volumes[old_spool]}" "${volumes[copy_spool]}"
+          mounted_probe "$CANDIDATE" 1000 unmigrated "${volumes[copy_data]}" "${volumes[copy_spool]}"
+          # Only the disposable marker copies. The app test below handles real state separately.
+          docker run --rm -i --network none --cap-drop=ALL \
+            -v "${volumes[copy_data]}:/data" -v "${volumes[copy_spool]}:/spool" \
+            --entrypoint /bin/sh "$BASELINE" -eus <<'CHECK'
+          for dir in /data /data/ppd /spool; do
+            test ! -L "$dir"
+            test "$(stat -c '%u:%g:%a' "$dir")" = "$(id -u):$(id -g):755"
+          done
+          chmod 2775 /data /data/ppd /spool
+          CHECK
           mounted_probe "$CANDIDATE" 1001 upgrade "${volumes[copy_data]}" "${volumes[copy_spool]}"
           mounted_probe "$CANDIDATE" 1000 upgrade "${volumes[copy_data]}" "${volumes[copy_spool]}"
-          echo '- Copied baseline volumes passed for both users.' >> "$GITHUB_STEP_SUMMARY"
+          echo '- Unchanged copies reproduced three denials. Migrated directories passed for both users.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out only the fork migration helper
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostics
+          sparse-checkout: scripts/validate-postscript-migration.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify queue migration, restart, loopback printing and rollback
+        timeout-minutes: 12
+        env:
+          CANDIDATE: ${{ steps.candidate.outputs.image-id }}
+          BASELINE: ${{ steps.baseline.outputs.image-id }}
+        run: |
+          test "$(git -C diagnostics rev-parse HEAD)" = "$GITHUB_SHA"
+          if ! command -v ipptool >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cups-ipp-utils
+          fi
+          python3 -u diagnostics/scripts/validate-postscript-migration.py
+          echo '- Drained queue, saved location, PPD, loopback printing and rollback passed.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record scope
         if: always()
