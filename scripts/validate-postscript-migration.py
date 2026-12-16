@@ -5,7 +5,8 @@ from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 import os
 from pathlib import Path
-from queue import Queue
+import plistlib
+from queue import Empty, Queue
 import re
 import socket
 import subprocess
@@ -18,6 +19,7 @@ DATA, SPOOL, RUNTIME = (f"/var/{part}/{APP}" for part in ("lib", "spool", "run")
 STATE = DATA + "/ps-printer-app.state"
 PPD = DATA + "/ppd/migration.ppd"
 QUEUE = "psmigration"
+IPP_CANCELED, IPP_ABORTED, IPP_COMPLETED = 7, 8, 9
 
 
 def check(condition, message):
@@ -92,7 +94,7 @@ for dir in "$1" "$1/ppd" "$2"; do
 done
 export LC_ALL=C
 spool=$(ls -A "$2")
-test -z "$spool" || { echo 'Spool is not empty. Stop the migration.'; exit 42; }
+test -z "$spool" || { echo 'Spool is not empty. Stop the migration.'; ls -lan "$2"; exit 42; }
 test "$(ls -A "$1/ppd")" = migration.ppd || { echo 'Unexpected PPD collection'; exit 42; }
 if [ "$(ls -A "$1")" != "$(printf 'ppd\nps-printer-app.state\n')" ]; then
   echo 'Unexpected data directory contents'
@@ -223,7 +225,30 @@ def server(image, pair, uid, gid):
         check(docker("inspect", "-f", "{{.State.ExitCode}}", cid) == "0", "Unclean server stop")
         check("Unable to create system state file" not in docker("logs", cid), "State save failed")
     except Exception:
-        print(docker("logs", "--tail", "60", cid))
+        # Repeated IPP queries can push the backend messages out of the log tail.
+        try:
+            logs = [line for line in docker("logs", cid).splitlines() if "envp[" not in line]
+            backend = [
+                line
+                for line in logs
+                if re.search(
+                    r"cfFilterChain|Backend:|cfFilterExternal \(socket\)|job-impressions-completed=",
+                    line,
+                )
+            ]
+            print("Recent backend messages", *backend[-25:], sep="\n")
+            print("Server log tail", *logs[-30:], sep="\n")
+            print(
+                docker(
+                    "exec",
+                    cid,
+                    "sh",
+                    "-c",
+                    'id; ls -l "$BACKEND_DIR/socket"; test -x "$BACKEND_DIR/socket" && echo "socket executable"',
+                )
+            )
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            print(f"Additional server diagnostics unavailable: {exc}")
         raise
     finally:
         docker("rm", "-f", cid)
@@ -269,17 +294,66 @@ def receive(listener, captures):
     while True:
         try:
             conn, _ = listener.accept()
-        except OSError:
+        except OSError as exc:
+            print(f"Loopback accept stopped: {exc}")
             return
         with conn:
+            print("Loopback connected")
             conn.settimeout(15)
+            payload = bytearray()
             try:
-                with conn.makefile("rb") as stream:
-                    payload = stream.read(4 * 1024 * 1024)
-            except OSError:
+                while chunk := conn.recv(65536):
+                    if not payload:
+                        print(f"Loopback first read: {len(chunk)} bytes")
+                    payload.extend(chunk)
+                    if len(payload) > 4 * 1024 * 1024:
+                        raise OSError("page exceeds the 4 MiB fixture limit")
+            except OSError as exc:
+                print(f"Loopback read error after {len(payload)} bytes: {exc}")
                 continue
+            print(f"Loopback EOF after {len(payload)} bytes")
             if payload:
                 captures.put(payload)
+
+
+def job_status(port, job_id):
+    # Use the numeric ID returned by submit -u, including after a queue restart.
+    query = f"""{{
+OPERATION Get-Job-Attributes
+GROUP operation-attributes-tag
+ATTR charset attributes-charset utf-8
+ATTR language attributes-natural-language en
+ATTR uri printer-uri $uri
+ATTR integer job-id {job_id}
+ATTR keyword requested-attributes job-id,job-state,job-state-reasons
+STATUS successful-ok
+EXPECT job-id
+EXPECT job-state
+EXPECT job-state-reasons
+}}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "job.test"
+        path.write_text(query)
+        result = subprocess.run(
+            [
+                "ipptool",
+                "-X",
+                "-L",
+                "-T",
+                "3",
+                f"ipp://localhost:{port}/ipp/print/{QUEUE}",
+                str(path),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+    (test,) = plistlib.loads(result.stdout)["Tests"]
+    (job,) = [group for group in test["ResponseAttributes"] if "job-id" in group]
+    check(job["job-id"] == job_id, f"Unexpected IPP job-id {job['job-id']}, expected {job_id}")
+    reasons = job["job-state-reasons"]
+    return job["job-state"], [reasons] if isinstance(reasons, str) else reasons
 
 
 def print_job(cid, port, captures, marker):
@@ -294,7 +368,7 @@ showpage
 %%EOF
 """
     docker("exec", "-i", cid, "sh", "-ec", "cat > /tmp/test.ps", data=document.encode())
-    docker(
+    submitted = docker(
         "exec",
         cid,
         APP,
@@ -306,19 +380,49 @@ showpage
         "/tmp/test.ps",
     )
 
-    def completed():
-        logs = docker("logs", cid)
-        check(not re.search(r"(Aborted|Canceled), job-impressions-completed=", logs), "Job failed")
-        return "Completed, job-impressions-completed=" in logs
-
-    wait_for(completed, f"No completed job for {marker}", 90)
-    deadline = time.monotonic() + 15
+    check(re.fullmatch(r"[1-9][0-9]*", submitted), f"Invalid submitted job-id {submitted!r}")
+    job_id = int(submitted)
+    print(f"{marker} submitted as job {job_id}")
+    deadline = time.monotonic() + 90
+    state, reasons, matched = None, [], False
+    query_error = None
     while time.monotonic() < deadline:
-        payload = captures.get(timeout=15)
-        if b"%!PS" in payload and marker.encode() in payload and b"showpage" in payload:
-            print(f"{marker} received {len(payload)} bytes of PostScript on loopback")
+        # A completed job and a complete page may arrive in either order.
+        if state != IPP_COMPLETED:
+            try:
+                status = job_status(port, job_id)
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+                detail = (exc.stderr or b"").decode(errors="replace").strip()
+                error = detail[-500:] or str(exc)
+                if error != query_error:
+                    print(f"{marker} IPP job query failed: {error}")
+                query_error = error
+            else:
+                query_error = None
+                if status != (state, reasons):
+                    state, reasons = status
+                    print(f"{marker} job {job_id} state={state} reasons={reasons}")
+                if state == IPP_COMPLETED:
+                    deadline = time.monotonic() + 15
+        while not matched:
+            try:
+                payload = captures.get_nowait()
+            except Empty:
+                break
+            matched = b"%!PS" in payload and marker.encode() in payload and b"showpage" in payload
+            print(f"{marker} loopback bytes={len(payload)} matched={matched}")
+        if state in (IPP_CANCELED, IPP_ABORTED) or "job-completed-with-errors" in reasons:
+            raise RuntimeError(
+                f"{marker} job {job_id} failed: state={state} reasons={reasons} matched={matched}"
+            )
+        if state == IPP_COMPLETED and matched:
+            print(f"{marker} job {job_id} completed with matching PostScript")
             return
-    raise RuntimeError(f"No matching PostScript payload for {marker}")
+        time.sleep(1)
+    raise TimeoutError(
+        f"{marker} job {job_id} timed out: state={state} reasons={reasons} matched={matched} "
+        f"query_error={query_error}"
+    )
 
 
 def verify_ppd(cid, digest):
