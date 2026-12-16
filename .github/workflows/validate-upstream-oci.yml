@@ -321,11 +321,13 @@ jobs:
           path: diagnostics
           sparse-checkout: |
             scripts/validate-postscript-migration.py
+            scripts/compare-postscript-delivery.py
             scripts/socket-probe.c
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Verify queue migration, restart, loopback printing and rollback
+        id: migration
         timeout-minutes: 12
         env:
           CANDIDATE: ${{ steps.candidate.outputs.image-id }}
@@ -338,9 +340,18 @@ jobs:
           fi
           cc -std=c11 -Wall -Wextra -Werror -static diagnostics/scripts/socket-probe.c -o socket-probe
           chmod 0755 socket-probe
+          echo 'controls_ready=true' >> "$GITHUB_OUTPUT"
           python3 -u diagnostics/scripts/validate-postscript-migration.py
           echo '- Direct socket control and baseline queue delivered separate marked pages.' >> "$GITHUB_STEP_SUMMARY"
           echo '- Drained queue, saved location, PPD, loopback printing and rollback passed.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare five fresh queues on the same baseline image
+        if: ${{ !cancelled() && steps.migration.outputs.controls_ready == 'true' }}
+        timeout-minutes: 15
+        env:
+          BASELINE: ${{ steps.baseline.outputs.image-id }}
+        run: |
+          python3 -u diagnostics/scripts/compare-postscript-delivery.py
 
       - name: Record scope
         if: always()
