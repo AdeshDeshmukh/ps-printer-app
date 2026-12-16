@@ -199,14 +199,21 @@ jobs:
           done
 
           probe() {
-            local image=$1 uid=$2 mode=$3
+            local image=$1 uid=$2 mode=$3 storage=image gid
             shift 3
-            local args=(--rm -i --network none --cap-drop=ALL)
+            local args=(--rm --network none --cap-drop=ALL)
             if [[ $uid == 1000 ]]; then
               args+=(--user 1000:1000 --group-add lp)
             fi
-            echo "Storage: $image, UID $uid, $mode"
-            docker run "${args[@]}" "$@" --entrypoint /bin/sh "$image" -eus -- "$uid" "$mode" <<'CHECK'
+            # Only mounted probes pass volume arguments. Match the runtime user
+            # even when the image supplies the primary group by name.
+            if (( $# )); then
+              storage=mounted
+              gid=$(docker run "${args[@]}" --entrypoint id "$image" -g)
+              args+=(--tmpfs "/var/run/ps-printer-app:rw,uid=$uid,gid=$gid,mode=0700")
+            fi
+            echo "Storage: $image, UID $uid, $mode ($storage)"
+            docker run -i "${args[@]}" "$@" --entrypoint /bin/sh "$image" -eus -- "$uid" "$mode" "$storage" <<'CHECK'
           export LC_ALL=C
           id
           test "$(id -u)" -eq "$1"
@@ -215,6 +222,12 @@ jobs:
             test "$(id -gn)" = lp
           else
             test "$(id -g)" = 1000
+          fi
+          if [ "$3" = mounted ]; then
+            runtime=/var/run/ps-printer-app
+            stat -c '%n %u:%g %a' "$runtime"
+            test "$(stat -f -c %T "$runtime")" = tmpfs
+            test "$(stat -c '%u:%g:%a' "$runtime")" = "$(id -u):$(id -g):700"
           fi
           failed=0
           for dir in /var/run/ps-printer-app /var/lib/ps-printer-app \
@@ -255,7 +268,7 @@ jobs:
           echo '- Candidate image paths passed for both users.' >> "$GITHUB_STEP_SUMMARY"
 
           mounted_probe() {
-            probe "$1" "$2" "$3" --tmpfs /var/run/ps-printer-app \
+            probe "$1" "$2" "$3" \
               -v "$4:/var/lib/ps-printer-app" -v "$5:/var/spool/ps-printer-app"
           }
           mounted_probe "$BASELINE" 1001 seed "${volumes[old_data]}" "${volumes[old_spool]}"
