@@ -19,6 +19,7 @@ DATA, SPOOL, RUNTIME = (f"/var/{part}/{APP}" for part in ("lib", "spool", "run")
 STATE = DATA + "/ps-printer-app.state"
 PPD = DATA + "/ppd/migration.ppd"
 QUEUE = "psmigration"
+MODEL = "Testvendor Migrationproof"
 IPP_CANCELED, IPP_ABORTED, IPP_COMPLETED = 7, 8, 9
 
 
@@ -145,8 +146,8 @@ def prepare_queue(image, pair):
     # Install a unique copy in the user PPD collection before starting the server.
     ppd = Path("baseline/generic-ps-printer.ppd").read_bytes()
     ppd = (
-        ppd.replace(b"Generic PostScript Printer", b"Testvendor Migrationproof")
-        .replace(b"(PostScript Printer)", b"(Testvendor Migrationproof)")
+        ppd.replace(b"Generic PostScript Printer", MODEL.encode())
+        .replace(b"(PostScript Printer)", f"({MODEL})".encode())
         .replace(b'"Generic"', b'"Testvendor"')
         .replace(b'"CMD:PS;"', b'"MFG:Testvendor;MDL:Migrationproof;CMD:PS;"')
     )
@@ -213,8 +214,9 @@ def server(image, pair, uid, gid):
         f"server-port={port}",
         "-o",
         "listen-hostname=127.0.0.1",
+        # Debug logging leaves a copy of each completed job in the spool.
         "-o",
-        "log-level=debug",
+        "log-level=info",
         "server",
     ).splitlines()[-1]
     try:
@@ -254,8 +256,8 @@ def server(image, pair, uid, gid):
         docker("rm", "-f", cid)
 
 
-def location(port, value, *, change=False):
-    # Ask the running queue directly. Reading the on-disk state alone can miss a failed load.
+def check_queue(port, value, *, change=False):
+    # The active driver reports the fixture PPD's nickname as its make and model.
     common = """GROUP operation-attributes-tag
 ATTR charset attributes-charset utf-8
 ATTR language attributes-natural-language en
@@ -274,10 +276,11 @@ STATUS successful-ok
     tests += f"""{{
 OPERATION Get-Printer-Attributes
 {common}
-ATTR keyword requested-attributes printer-location,printer-name
+ATTR keyword requested-attributes printer-location,printer-name,printer-make-and-model
 STATUS successful-ok
 EXPECT printer-name WITH-VALUE {QUEUE}
 EXPECT printer-location WITH-VALUE {value}
+EXPECT printer-make-and-model OF-TYPE text COUNT 1 WITH-VALUE "{MODEL}"
 }}
 """
     with tempfile.TemporaryDirectory() as tmp:
@@ -427,7 +430,6 @@ showpage
 
 def verify_ppd(cid, digest):
     check(docker("exec", cid, "sha256sum", PPD).split()[0] == digest, "PPD changed")
-    check(f"Using PPD {PPD}" in docker("logs", cid), "Queue did not select the user PPD")
 
 
 def main():
@@ -459,7 +461,7 @@ def main():
                 "-v",
                 f"cups:socket://127.0.0.1:{listener.getsockname()[1]}/?waiteof=false",
             )
-            location(port, "before", change=True)
+            check_queue(port, "before", change=True)
             verify_ppd(cid, digest)
             print_job(cid, port, captures, "PS43-BASELINE")
         manifest = helper(baseline, original, INVENTORY, root=True)
@@ -469,12 +471,12 @@ def main():
         try:
             migrate(candidate, trial, manifest, gid)
             with server(candidate, trial, 1000, 1000) as (cid, port):
-                location(port, "before")
+                check_queue(port, "before")
                 verify_ppd(cid, digest)
-                location(port, "after", change=True)
+                check_queue(port, "after", change=True)
             print("Restart candidate without adding a queue")
             with server(candidate, trial, 1000, 1000) as (cid, port):
-                location(port, "after")
+                check_queue(port, "after")
                 verify_ppd(cid, digest)
                 print_job(cid, port, captures, "PS43-RESTART")
         finally:
@@ -482,7 +484,7 @@ def main():
             print("Verify rollback using baseline and independent original data")
             try:
                 with server(baseline, rollback, 1001, gid) as (cid, port):
-                    location(port, "before")
+                    check_queue(port, "before")
                     verify_ppd(cid, digest)
                     print_job(cid, port, captures, "PS43-ROLLBACK")
             finally:
