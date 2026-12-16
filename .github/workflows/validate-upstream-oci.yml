@@ -314,12 +314,14 @@ jobs:
           mounted_probe "$CANDIDATE" 1000 upgrade "${volumes[copy_data]}" "${volumes[copy_spool]}"
           echo '- Unchanged copies reproduced three denials. Migrated directories passed for both users.' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Check out only the fork migration helper
+      - name: Check out only the fork migration diagnostics
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: diagnostics
-          sparse-checkout: scripts/validate-postscript-migration.py
+          sparse-checkout: |
+            scripts/validate-postscript-migration.py
+            scripts/socket-probe.c
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -334,7 +336,10 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends cups-ipp-utils
           fi
+          cc -std=c11 -Wall -Wextra -Werror -static diagnostics/scripts/socket-probe.c -o socket-probe
+          chmod 0755 socket-probe
           python3 -u diagnostics/scripts/validate-postscript-migration.py
+          echo '- Direct socket control and baseline queue delivered separate marked pages.' >> "$GITHUB_STEP_SUMMARY"
           echo '- Drained queue, saved location, PPD, loopback printing and rollback passed.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record scope

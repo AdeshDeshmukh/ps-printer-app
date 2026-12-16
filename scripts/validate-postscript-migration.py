@@ -21,6 +21,8 @@ PPD = DATA + "/ppd/migration.ppd"
 QUEUE = "psmigration"
 MODEL = "Testvendor Migrationproof"
 IPP_CANCELED, IPP_ABORTED, IPP_COMPLETED = 7, 8, 9
+BACKEND = "/usr/libexec/ps-printer-app/backend/socket"
+PROBE = "./socket-probe"
 
 
 def check(condition, message):
@@ -234,7 +236,7 @@ def server(image, pair, uid, gid):
                 line
                 for line in logs
                 if re.search(
-                    r"cfFilterChain|Backend:|cfFilterExternal \(socket\)|job-impressions-completed=",
+                    r"cfFilterChain|cfFilterP(Open|Close)|Backend:|cfFilterExternal \(socket\)|job-impressions-completed=",
                     line,
                 )
             ]
@@ -359,8 +361,8 @@ EXPECT job-state-reasons
     return job["job-state"], [reasons] if isinstance(reasons, str) else reasons
 
 
-def print_job(cid, port, captures, marker):
-    document = f"""%!PS-Adobe-3.0
+def page(marker):
+    return f"""%!PS-Adobe-3.0
 %%Pages: 1
 %%EndComments
 %%Page: 1 1
@@ -369,8 +371,11 @@ def print_job(cid, port, captures, marker):
 showpage
 %%Trailer
 %%EOF
-"""
-    docker("exec", "-i", cid, "sh", "-ec", "cat > /tmp/test.ps", data=document.encode())
+""".encode()
+
+
+def print_job(cid, port, captures, marker):
+    docker("exec", "-i", cid, "sh", "-ec", "cat > /tmp/test.ps", data=page(marker))
     submitted = docker(
         "exec",
         cid,
@@ -432,6 +437,100 @@ def verify_ppd(cid, digest):
     check(docker("exec", cid, "sha256sum", PPD).split()[0] == digest, "PPD changed")
 
 
+def check_backend(cid, baseline):
+    check(docker("inspect", "-f", "{{.Image}}", cid) == baseline, "Baseline image changed")
+    print("Baseline", baseline, docker("exec", cid, "id"), BACKEND)
+    print(docker("exec", cid, "sh", "-c", "rpm -q cups || echo 'CUPS version unavailable'"))
+    hashes = docker("exec", cid, "sha256sum", BACKEND, "/usr/lib/cups/backend/socket").splitlines()
+    check(len(hashes) == 2 and hashes[0].split()[0] == hashes[1].split()[0], "Socket copies differ")
+    print("Socket SHA-256", hashes[0].split()[0])
+
+
+def direct_socket(cid):
+    # Use an independent port and marker. Direct bytes must never satisfy a queue check.
+    document = page("PS43-DIRECT")
+    docker("cp", PROBE, f"{cid}:/tmp/ps43-direct")
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        uri = f"socket://127.0.0.1:{listener.getsockname()[1]}/?waiteof=false"
+        started = time.monotonic()
+        # Record the connection even if the process reported a nonzero exit.
+        result = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-i",
+                "-e",
+                f"DEVICE_URI={uri}",
+                cid,
+                "/tmp/ps43-direct",
+                "--direct",
+            ],
+            input=document,
+            capture_output=True,
+            timeout=30,
+        )
+        print(f"PS43-DIRECT exit={result.returncode} elapsed={time.monotonic() - started:.2f}s")
+        print(result.stderr[-500:].decode(errors="replace"))
+        # One small page fits in the socket buffer. The backend does not wait for a reply.
+        listener.settimeout(3)
+        try:
+            conn, _ = listener.accept()
+        except TimeoutError as exc:
+            raise RuntimeError("PS43-DIRECT no connection recorded") from exc
+        with conn:
+            print("PS43-DIRECT connected")
+            conn.settimeout(3)
+            with conn.makefile("rb") as stream:
+                received = stream.read(len(document) + 1)
+        print(f"PS43-DIRECT bytes={len(received)} exact={received == document}")
+        check(result.returncode == 0, "Direct backend exited unsuccessfully")
+        check(received == document, "Direct backend did not deliver the exact control page")
+
+
+def seed_queue(cid, port, driver, digest, listener):
+    docker(
+        "exec",
+        cid,
+        APP,
+        "add",
+        "-u",
+        f"ipp://localhost:{port}/ipp/system",
+        "-d",
+        QUEUE,
+        "-m",
+        driver,
+        "-v",
+        f"cups:socket://127.0.0.1:{listener.getsockname()[1]}/?waiteof=false",
+    )
+    check_queue(port, "before", change=True)
+    verify_ppd(cid, digest)
+
+
+def trace_queue(baseline, gid):
+    # Only this disposable container gets a wrapper. Never change the original volumes.
+    with ExitStack() as stack:
+        pair = new_pair(stack)
+        driver, digest = prepare_queue(baseline, pair)
+        captures = Queue()
+        listener = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+        Thread(target=receive, args=(listener, captures), daemon=True).start()
+        with server(baseline, pair, 1001, gid) as (cid, port):
+            check_backend(cid, baseline)
+            seed_queue(cid, port, driver, digest, listener)
+            docker("cp", PROBE, f"{cid}:{BACKEND}")
+            try:
+                print_job(cid, port, captures, "PS43-TRACE")
+            finally:
+                for _ in range(10):
+                    log = docker(
+                        "exec", cid, "sh", "-c", "cat /tmp/ps43-socket.log 2>/dev/null || :"
+                    )
+                    if "socket exit=" in log:
+                        break
+                    time.sleep(0.3)
+                print("Diagnostic queue", log or "No backend invocation recorded", sep="\n")
+
+
 def main():
     baseline, candidate = os.environ["BASELINE"], os.environ["CANDIDATE"]
     check(baseline != candidate, "Images must differ")
@@ -447,23 +546,25 @@ def main():
         Thread(target=receive, args=(listener, captures), daemon=True).start()
         print("Seed baseline queue with", driver)
         with server(baseline, original, 1001, gid) as (cid, port):
-            docker(
-                "exec",
-                cid,
-                APP,
-                "add",
-                "-u",
-                f"ipp://localhost:{port}/ipp/system",
-                "-d",
-                QUEUE,
-                "-m",
-                driver,
-                "-v",
-                f"cups:socket://127.0.0.1:{listener.getsockname()[1]}/?waiteof=false",
-            )
-            check_queue(port, "before", change=True)
-            verify_ppd(cid, digest)
-            print_job(cid, port, captures, "PS43-BASELINE")
+            check_backend(cid, baseline)
+            seed_queue(cid, port, driver, digest, listener)
+            direct_error = None
+            try:
+                direct_socket(cid)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                direct_error = exc
+                print("Direct control failed. Still checking the original queue.", exc)
+            try:
+                print_job(cid, port, captures, "PS43-BASELINE")
+            except (RuntimeError, TimeoutError):
+                print("Baseline queue failed. Tracing a fresh queue for evidence only.")
+                try:
+                    trace_queue(baseline, gid)
+                except Exception as exc:
+                    print("Diagnostic queue also failed", exc)
+                raise
+            if direct_error is not None:
+                raise direct_error
         manifest = helper(baseline, original, INVENTORY, root=True)
         print("Stopped baseline\n" + manifest)
         trial = clone(stack, baseline, original, manifest)
