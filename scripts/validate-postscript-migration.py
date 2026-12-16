@@ -49,16 +49,19 @@ def new_pair(stack):
     return pair
 
 
-def mounts(pair, source=False):
+def mounts(pair, *, source=False, nocopy=False):
     paths = ("/old-data", "/old-spool") if source else (DATA, SPOOL)
-    return [
-        item
-        for name, path in zip(pair, paths, strict=True)
-        for item in ("-v", f"{name}:{path}" + (":ro" if source else ""))
-    ]
+    args = []
+    for name, path in zip(pair, paths, strict=True):
+        if source or nocopy:
+            spec = f"type=volume,src={name},dst={path},volume-nocopy"
+            args += ["--mount", spec + (",readonly" if source else "")]
+        else:
+            args += ["-v", f"{name}:{path}"]
+    return args
 
 
-def helper(image, pair, script, *, source=None, data=None, root=False, params=()):
+def helper(image, pair, script, *, source=None, data=None, root=False, params=(), initialize=False):
     args = ["run", "--rm", "--pull=never", "--network", "none", "--cap-drop=ALL", "-i"]
     if root:
         args += [
@@ -71,10 +74,11 @@ def helper(image, pair, script, *, source=None, data=None, root=False, params=()
         ]
     if source:
         check(set(pair).isdisjoint(source), "Source and destination overlap")
-        args += mounts(source, True)
+        args += mounts(source, source=True)
+    # A drained spool is empty. Docker can reset its mode from the image before stat runs.
     return docker(
         *args,
-        *mounts(pair),
+        *mounts(pair, nocopy=not initialize),
         "--entrypoint",
         "/bin/sh",
         image,
@@ -113,7 +117,11 @@ sha256sum "$3" "$4"
 
 MIGRATE = r"""
 for dir in "$1" "$1/ppd" "$2"; do
-  test "$(stat -c '%u:%g:%a' "$dir")" = "1001:$5:755"
+  actual=$(stat -c '%u:%g:%a' "$dir")
+  if [ "$actual" != "1001:$5:755" ]; then
+    echo "Unexpected directory metadata for $dir (expected 1001:$5:755, got $actual)" >&2
+    exit 44
+  fi
 done
 for file in "$3" "$4"; do
   test "$(stat -c '%u:%g' "$file")" = "1001:$5"
@@ -153,7 +161,7 @@ def prepare_queue(image, pair):
         .replace(b'"Generic"', b'"Testvendor"')
         .replace(b'"CMD:PS;"', b'"MFG:Testvendor;MDL:Migrationproof;CMD:PS;"')
     )
-    helper(image, pair, 'umask 022; cat > "$4"', data=ppd)
+    helper(image, pair, 'umask 022; cat > "$4"', data=ppd, initialize=True)
     listing = docker(
         "run",
         "--rm",
@@ -538,7 +546,7 @@ def main():
         check(re.fullmatch("sha256:[0-9a-f]{64}", image), "Expected loaded image ID")
     with ExitStack() as stack:
         original = new_pair(stack)
-        gid = helper(baseline, original, "id -g")
+        gid = helper(baseline, original, "id -g", initialize=True)
         check(gid.isdecimal() and helper(baseline, original, "id -gn") == "lp", "Expected lp")
         driver, digest = prepare_queue(baseline, original)
         captures = Queue()
