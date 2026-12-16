@@ -1,0 +1,286 @@
+name: Validate PostScript OCI packaging in the fork
+
+on:
+  push:
+    branches: [test/postscript-discovery]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.repository == 'AdeshDeshmukh/ps-printer-app'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the packaging candidate
+        uses: actions/checkout@v4
+        with:
+          ref: 00d835b5e314316dc18951aa6a6dcb1d631ae04f
+          path: candidate
+          persist-credentials: false
+
+      - name: Check out the unchanged PR head for comparison
+        uses: actions/checkout@v4
+        with:
+          ref: 5618b62697d5a72e2931d9720102f090079eb30c
+          path: baseline
+          persist-credentials: false
+
+      - name: Verify both revisions before building
+        run: |
+          test "$(git -C candidate rev-parse HEAD)" = 00d835b5e314316dc18951aa6a6dcb1d631ae04f
+          test "$(git -C baseline rev-parse HEAD)" = 5618b62697d5a72e2931d9720102f090079eb30c
+          {
+            echo "Workflow commit: $GITHUB_SHA"
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            for src in candidate baseline; do
+              echo "- $src: $(git -C "$src" rev-parse HEAD)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the candidate and check two HTTP connections
+        id: candidate
+        uses: OpenPrinting/pappl-retrofit/.github/actions/oci-build-smoke@b1e4a4e72a52506ba94b42a09f157d2596f5b328
+        with:
+          context: candidate
+          image-tag: ps-printer-app:candidate
+          hostname: ps-smoke
+
+      - name: Build the baseline and check two HTTP connections
+        id: baseline
+        uses: OpenPrinting/pappl-retrofit/.github/actions/oci-build-smoke@b1e4a4e72a52506ba94b42a09f157d2596f5b328
+        with:
+          context: baseline
+          image-tag: ps-printer-app:baseline
+          hostname: ps-smoke
+
+      - name: Verify loaded images and record shared layers
+        env:
+          CANDIDATE: ${{ steps.candidate.outputs.image-id }}
+          BASELINE: ${{ steps.baseline.outputs.image-id }}
+        run: |
+          test -n "$CANDIDATE"
+          test -n "$BASELINE"
+          test "$CANDIDATE" != "$BASELINE"
+          for tag in candidate baseline; do
+            image=$(docker image inspect --format '{{.Id}}' "ps-printer-app:$tag")
+            expected=$CANDIDATE
+            if [[ $tag == baseline ]]; then expected=$BASELINE; fi
+            test "$image" = "$expected"
+            echo "- $tag image: $image (both HTTP checks passed)" >> "$GITHUB_STEP_SUMMARY"
+            docker image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' "$image" > "$tag.layers"
+          done
+          # Log layer differences so dependency drift remains visible.
+          diff -u baseline.layers candidate.layers || test "$?" -eq 1
+
+      - name: Check HP and Foomatic drivers as both users
+        env:
+          IMAGE_ID: ${{ steps.candidate.outputs.image-id }}
+        run: |
+          for uid in 1001 1000; do
+            echo "Checking drivers and filters as UID $uid"
+            args=(--rm --cap-drop=ALL)
+            if [[ $uid == 1000 ]]; then
+              args+=(--user 1000:1000 --group-add lp)
+            fi
+            docker run "${args[@]}" "$IMAGE_ID" drivers > drivers.txt
+            grep -Ei 'laserjet.*e[ _-]*78528' drivers.txt
+            grep -Ei 'page[ _-]*wide.*4600' drivers.txt
+            grep -Ei 'design[ _-]*jet.*t[ _-]*1300.*(postscript|ps)' drivers.txt
+            awk 'NF && seen[$1]++ { print "Duplicate driver ID:", $1; duplicate=1 }
+                 END { exit duplicate }' drivers.txt
+            for model in \
+              'oki.*b[ _-]*430([^[:alnum:]]|$)' \
+              'oki.*b[ _-]*440([^[:alnum:]]|$)' \
+              'oki.*c[ _-]*321([^[:alnum:]]|$)' \
+              'oki.*c[ _-]*331([^[:alnum:]]|$)' \
+              'oki.*c[ _-]*531([^[:alnum:]]|$)' \
+              'nrg[^;]*;mdl:im[ _-]*370;' \
+              'nrg[^;]*;mdl:im[ _-]*460;' \
+              'ricoh[^;]*;mdl:im[ _-]*370;' \
+              'ricoh.*im[ _-]*370[ _-]*f[ _-]*jpn' \
+              'ricoh[^;]*;mdl:im[ _-]*460;' \
+              'ricoh[^;]*;mdl:im[ _-]*460[ _-]*ftl;' \
+              'ricoh.*im[ _-]*460[ _-]*f[ _-]*jpn' \
+              'generic[ _-]+ps[ _-]+printer'; do
+              if ! grep -Ei "$model" drivers.txt; then
+                printf 'Missing expected Foomatic model: %s\n' "$model" >&2
+                exit 1
+              fi
+            done
+
+            docker run "${args[@]}" -i --entrypoint /bin/sh "$IMAGE_ID" -es -- "$uid" <<'CHECK'
+          test "$(id -u)" -eq "$1"
+          if [ "$1" = 1001 ]; then
+            test "$(id -gn)" = lp
+          else
+            test "$(id -g)" -eq 1000
+          fi
+          id -G | grep -qw "$(id -g printer-app)"
+          for backend in ipp lpd usb; do
+            test -x "$BACKEND_DIR/$backend"
+          done
+          filter=/usr/lib/ps-printer-app/filter/hpps
+          test -x "$filter"
+          libraries=$(ldd "$filter")
+          printf '%s\n' "$libraries"
+          printf '%s\n' "$libraries" | grep -F 'libcups.so.2 => /'
+          if printf '%s\n' "$libraries" | grep -F 'not found'; then
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          trap 'rm -f "$work/input.ps" "$work/output.ps" && rmdir "$work"' EXIT
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-HPPS-SMOKE) show
+          showpage
+          %%EOF
+          POSTSCRIPT
+          export PPD=/usr/share/ppd/hplip-ps/hp-color_laserjet_mfp_e78528-ps.ppd
+          "$filter" 1 test-user test-job 1 \
+            'PageSize=A4 HPPinPrnt=True HPFIDigit=1 HPSEDigit=0 HPTHDigit=4 HPFTDigit=2' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-HPPS-SMOKE' "$work/output.ps"
+          grep -aF '@PJL SET HOLDTYPE=PRIVATE' "$work/output.ps"
+          grep -aF '@PJL SET HOLDKEY=1042' "$work/output.ps"
+
+          ppds=/usr/share/ppd/foomatic-supplement
+          filter=/usr/lib/ps-printer-app/filter/foomatic-rip
+          test -x "$filter"
+          test "$(find "$ppds" -type f -name '*.ppd' | wc -l)" -eq 13
+          export PPD="$ppds/Ricoh/PS/Generic_PS_Printer.ppd"
+          for option in StapleLocation RIPunch Booklet LockedPrintPassword; do
+            grep -F "*OpenUI *$option/" "$PPD"
+          done
+
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%EndComments
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-FOOMATIC-SMOKE) show
+          showpage
+          %%Trailer
+          %%EOF
+          POSTSCRIPT
+          "$filter" 1 test-user ps43-foomatic-test 1 'PageSize=A4' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-FOOMATIC-SMOKE' "$work/output.ps"
+          grep -aF '%%Title: (ps43-foomatic-test)' "$work/output.ps"
+          CHECK
+          done
+          echo '- HP, Foomatic and backend permissions passed for both users.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check image paths, fresh volumes and a copy of baseline data
+        env:
+          CANDIDATE: ${{ steps.candidate.outputs.image-id }}
+          BASELINE: ${{ steps.baseline.outputs.image-id }}
+        run: |
+          # Each run gets its own empty Docker volumes. Never use the install names.
+          declare -A volumes=()
+          cleanup() {
+            if (( ${#volumes[@]} )); then
+              docker volume rm "${volumes[@]}" >/dev/null || exit 1
+            fi
+          }
+          trap cleanup EXIT
+          for slot in old_data old_spool new_data new_spool copy_data copy_spool; do
+            volume=$(docker volume create)
+            volumes[$slot]=$volume
+          done
+
+          probe() {
+            local image=$1 uid=$2 mode=$3
+            shift 3
+            local args=(--rm -i --network none --cap-drop=ALL)
+            if [[ $uid == 1000 ]]; then
+              args+=(--user 1000:1000 --group-add lp)
+            fi
+            echo "Storage: $image, UID $uid, $mode"
+            docker run "${args[@]}" "$@" --entrypoint /bin/sh "$image" -eus -- "$uid" "$mode" <<'CHECK'
+          export LC_ALL=C
+          id
+          test "$(id -u)" -eq "$1"
+          id -G | grep -qw "$(id -g printer-app)"
+          if [ "$1" = 1001 ]; then
+            test "$(id -gn)" = lp
+          else
+            test "$(id -g)" = 1000
+          fi
+          failed=0
+          for dir in /var/run/ps-printer-app /var/lib/ps-printer-app \
+                     /var/lib/ps-printer-app/ppd /var/spool/ps-printer-app
+          do
+            stat -c '%n %u:%g %a' "$dir"
+            if [ "$dir" != /var/run/ps-printer-app ]; then
+              case "$2" in
+                seed) printf 'old\n' > "$dir/.ps43-marker" ;;
+                upgrade) test "$(cat "$dir/.ps43-marker")" = old ;;
+              esac
+            fi
+            if ! current=$(mktemp "$dir/.ps43.XXXXXX" 2>&1); then
+              printf 'Write failed (%s, UID %s, %s): %s\n' "$2" "$1" "$dir" "$current" >&2
+              # Only the original image under the alternate UID is diagnostic.
+              case "$2:$current" in
+                baseline:*"Permission denied"*) continue ;;
+                *) failed=1; continue ;;
+              esac
+            fi
+            next=$(mktemp "$dir/.ps43.XXXXXX")
+            printf '%s\n' first > "$current"
+            test "$(cat "$current")" = first
+            printf '%s\n' second > "$next"
+            mv -f "$next" "$current"
+            test "$(cat "$current")" = second
+            rm "$current"
+            echo "Writable: $dir"
+          done
+          exit "$failed"
+          CHECK
+          }
+
+          probe "$BASELINE" 1001 image
+          probe "$BASELINE" 1000 baseline
+          probe "$CANDIDATE" 1001 image
+          probe "$CANDIDATE" 1000 image
+          echo '- Candidate image paths passed for both users.' >> "$GITHUB_STEP_SUMMARY"
+
+          mounted_probe() {
+            probe "$1" "$2" "$3" --tmpfs /var/run/ps-printer-app \
+              -v "$4:/var/lib/ps-printer-app" -v "$5:/var/spool/ps-printer-app"
+          }
+          mounted_probe "$BASELINE" 1001 seed "${volumes[old_data]}" "${volumes[old_spool]}"
+          mounted_probe "$BASELINE" 1000 baseline "${volumes[old_data]}" "${volumes[old_spool]}"
+          mounted_probe "$CANDIDATE" 1000 fresh "${volumes[new_data]}" "${volumes[new_spool]}"
+          mounted_probe "$CANDIDATE" 1001 fresh "${volumes[new_data]}" "${volumes[new_spool]}"
+          echo '- Fresh candidate volumes and tmpfs passed for both users.' >> "$GITHUB_STEP_SUMMARY"
+
+          echo '- Testing copies of populated baseline volumes. A write failure here blocks upgrade support.' >> "$GITHUB_STEP_SUMMARY"
+          # Copy only this run's fixtures, retaining the earlier directory modes.
+          copy_volume() {
+            docker run --rm -i --network none --user 0:0 \
+              -v "$1:/source:ro" -v "$2:/target" \
+              --entrypoint /bin/sh "$BASELINE" -eus <<'CHECK'
+          cp -a /source/. /target/
+          test "$(stat -c '%u:%g:%a' /source)" = "$(stat -c '%u:%g:%a' /target)"
+          CHECK
+          }
+          copy_volume "${volumes[old_data]}" "${volumes[copy_data]}"
+          copy_volume "${volumes[old_spool]}" "${volumes[copy_spool]}"
+          mounted_probe "$CANDIDATE" 1001 upgrade "${volumes[copy_data]}" "${volumes[copy_spool]}"
+          mounted_probe "$CANDIDATE" 1000 upgrade "${volumes[copy_data]}" "${volumes[copy_spool]}"
+          echo '- Copied baseline volumes passed for both users.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record scope
+        if: always()
+        run: |
+          echo 'Docker only. Quadlet, Avahi, host policy and LAN printing need separate Linux tests.' >> "$GITHUB_STEP_SUMMARY"
