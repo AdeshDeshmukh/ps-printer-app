@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 APP = "ps-printer-app"
 QUEUE = "ps43persist"
@@ -199,10 +200,89 @@ def print_page(uri, sink, marker):
     print(f"{marker} received {len(payload)} matching PostScript bytes")
 
 
+PROBE = """
+id
+test "$(id -u)" = "$1" && test "$(id -g)" = "$2" || exit 1
+id -Gn | grep -qw lp
+owner=$1:$2
+variant=$3
+shift 3
+runtime=$(readlink -f "$1")
+echo "workdir=$(pwd -P) runtime=$runtime"
+test "$(pwd -P)" = "$runtime"
+mount=none
+while read -r _ _ _ _ dest rest; do
+    if [ "$dest" = "$runtime" ]; then
+        mount=$rest
+        echo "mountinfo $dest $rest"
+    fi
+done < /proc/self/mountinfo
+fs=$(stat -f -c %T "$runtime")
+echo "runtime filesystem=$fs mount=$mount"
+failed=0
+case "$variant" in
+    bare|owned)
+        if [ "$mount" = none ] || [ "$fs" != tmpfs ]; then
+            echo "Expected a tmpfs at $runtime"
+            failed=1
+        fi ;;
+    omitted)
+        if [ "$mount" != none ]; then
+            echo "Unexpected mount at $runtime"
+            failed=1
+        fi ;;
+    *) exit 2 ;;
+esac
+if [ "$variant" = owned ] && [ "$(stat -c '%u:%g %a' "$runtime")" != "$owner 700" ]; then
+    echo "Expected $owner mode 700"
+    failed=1
+fi
+for dir do
+    stat -c "%n %u:%g %a" "$dir" || failed=1
+    if file=$(mktemp "$dir/.ps43.XXXXXX") && rm "$file"; then
+        echo "WRITE PASS $dir"
+    else
+        echo "WRITE FAIL $dir"
+        failed=1
+    fi
+done
+exit "$failed"
+"""
+
+
 def runtime(image):
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "Expected candidate image ID")
     uid, gid = os.getuid(), os.getgid()
     require(uid != 0, "Must run rootless")
+    # Podman 4.9 turns U into uid/gid for tmpfs. Never apply it to persistent volumes.
+    variants = {
+        "bare": ["--tmpfs", RUNTIME],
+        "omitted": [],
+        "owned": ["--tmpfs", f"{RUNTIME}:rw,U,mode=0700"],
+    }
+    failures = []
+    for name, options in variants.items():
+        print(f"::group::Runtime {name} {options}")
+        try:
+            trial(image, uid, gid, name, options)
+        except Exception as exc:
+            traceback.print_exc()
+            failures.append(name)
+            result = f"FAIL ({type(exc).__name__}, see log)"
+        else:
+            result = "PASS (writes and both deliveries with one saved queue)"
+        finally:
+            print("::endgroup::")
+        line = f"- Runtime {name} — {result}"
+        print(line)
+        if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a", encoding="utf-8") as out:
+                print(line, file=out)
+    require(not failures, f"Failed runtime configurations: {', '.join(failures)}")
+
+
+def trial(image, uid, gid, name, options):
+    # Only the two launches within a trial share storage.
     with ExitStack() as stack:
         mounts = []
         for dest in (DATA, SPOOL):
@@ -213,7 +293,7 @@ def runtime(image):
         sink = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
         with socket.create_server(("127.0.0.1", 0)) as reservation:
             port = reservation.getsockname()[1]
-        # Recreate the process and runtime mount. Reuse only the named storage.
+        # Recreate the container. Reuse only the named storage.
         for marker in ("PS43-FIRST", "PS43-SECOND"):
             start = time.monotonic()
             cid = podman(
@@ -226,8 +306,7 @@ def runtime(image):
                 "--user",
                 f"{uid}:{gid}",
                 "--group-add=lp",
-                "--tmpfs",
-                RUNTIME,
+                *options,
                 *mounts,
                 image[7:],
                 "-o",
@@ -247,20 +326,11 @@ def runtime(image):
                         cid,
                         "sh",
                         "-ec",
-                        """
-                    id
-                    test "$(id -u)" = "$1" && test "$(id -g)" = "$2" || exit 1
-                    id -Gn | grep -qw lp
-                    shift 2
-                    for dir do
-                      stat -c "%n %u:%g %a" "$dir"
-                      file=$(mktemp "$dir/.ps43.XXXXXX")
-                      rm "$file"
-                    done
-                """,
+                        PROBE,
                         "sh",
                         str(uid),
                         str(gid),
+                        name,
                         RUNTIME,
                         DATA,
                         DATA + "/ppd",

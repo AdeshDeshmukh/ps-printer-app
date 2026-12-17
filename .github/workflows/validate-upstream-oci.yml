@@ -390,11 +390,9 @@ jobs:
           echo "PODMAN_IMAGE_ID=sha256:$digest" >> "$GITHUB_ENV"
           echo "- Docker $CANDIDATE, imported config sha256:$digest" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Check rootless printing before and after container recreation
-        timeout-minutes: 12
-        run: |
-          python3 -u diagnostics/scripts/validate-postscript-quadlet.py runtime
-          echo '- Two marked pages delivered with one saved queue on fresh Podman volumes.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare bare, omitted and user-owned runtime mounts in rootless Podman
+        timeout-minutes: 25
+        run: python3 -u diagnostics/scripts/validate-postscript-quadlet.py runtime
 
       - name: Record scope
         if: always()
