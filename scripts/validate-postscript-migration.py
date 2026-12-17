@@ -1,4 +1,4 @@
-"""Fork-only Linux CI. Migrate a stopped, drained test queue on disposable volumes."""
+"""Fork-only Linux CI. Migrate a drained native socket queue on disposable volumes."""
 
 from contextlib import contextmanager, ExitStack
 from hashlib import sha256
@@ -230,6 +230,7 @@ def server(image, pair, uid, gid):
         "server",
     ).splitlines()[-1]
     try:
+        check(docker("inspect", "-f", "{{.Image}}", cid) == image, "Unexpected application image")
         wait_for(lambda: ready(port), "Application startup timed out")
         check(docker("exec", cid, "id", "-u") == str(uid), "Wrong application UID")
         yield cid, port
@@ -250,15 +251,7 @@ def server(image, pair, uid, gid):
             ]
             print("Recent backend messages", *backend[-25:], sep="\n")
             print("Server log tail", *logs[-30:], sep="\n")
-            print(
-                docker(
-                    "exec",
-                    cid,
-                    "sh",
-                    "-c",
-                    'id; ls -l "$BACKEND_DIR/socket"; test -x "$BACKEND_DIR/socket" && echo "socket executable"',
-                )
-            )
+            print(docker("exec", cid, "id"))
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             print(f"Additional server diagnostics unavailable: {exc}")
         raise
@@ -445,6 +438,7 @@ def verify_ppd(cid, digest):
     check(docker("exec", cid, "sha256sum", PPD).split()[0] == digest, "PPD changed")
 
 
+# Only the separate CUPS delivery diagnostic invokes these two controls.
 def check_backend(cid, baseline):
     check(docker("inspect", "-f", "{{.Image}}", cid) == baseline, "Baseline image changed")
     print("Baseline", baseline, docker("exec", cid, "id"), BACKEND)
@@ -495,7 +489,8 @@ def direct_socket(cid):
         check(received == document, "Direct backend did not deliver the exact control page")
 
 
-def seed_queue(cid, port, driver, digest, listener):
+def add_queue(cid, port, driver, uri):
+    print("Add queue", QUEUE, "using", driver, uri)
     docker(
         "exec",
         cid,
@@ -508,35 +503,8 @@ def seed_queue(cid, port, driver, digest, listener):
         "-m",
         driver,
         "-v",
-        f"cups:socket://127.0.0.1:{listener.getsockname()[1]}/?waiteof=false",
+        uri,
     )
-    check_queue(port, "before", change=True)
-    verify_ppd(cid, digest)
-
-
-def trace_queue(baseline, gid):
-    # Only this disposable container gets a wrapper. Never change the original volumes.
-    with ExitStack() as stack:
-        pair = new_pair(stack)
-        driver, digest = prepare_queue(baseline, pair)
-        captures = Queue()
-        listener = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
-        Thread(target=receive, args=(listener, captures), daemon=True).start()
-        with server(baseline, pair, 1001, gid) as (cid, port):
-            check_backend(cid, baseline)
-            seed_queue(cid, port, driver, digest, listener)
-            docker("cp", PROBE, f"{cid}:{BACKEND}")
-            try:
-                print_job(cid, port, captures, "PS43-TRACE")
-            finally:
-                for _ in range(10):
-                    log = docker(
-                        "exec", cid, "sh", "-c", "cat /tmp/ps43-socket.log 2>/dev/null || :"
-                    )
-                    if "socket exit=" in log:
-                        break
-                    time.sleep(0.3)
-                print("Diagnostic queue", log or "No backend invocation recorded", sep="\n")
 
 
 def main():
@@ -548,31 +516,24 @@ def main():
         original = new_pair(stack)
         gid = helper(baseline, original, "id -g", initialize=True)
         check(gid.isdecimal() and helper(baseline, original, "id -gn") == "lp", "Expected lp")
-        driver, digest = prepare_queue(baseline, original)
         captures = Queue()
         listener = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
         Thread(target=receive, args=(listener, captures), daemon=True).start()
-        print("Seed baseline queue with", driver)
+        # Keep this listener alive for the device URI saved in both copies.
+        uri = f"socket://127.0.0.1:{listener.getsockname()[1]}"
+
+        # Exercise PAPPL's native device with the built-in driver on separate volumes.
+        with server(baseline, new_pair(stack), 1001, gid) as (cid, port):
+            add_queue(cid, port, "generic--postscript-printer--en", uri)
+            print_job(cid, port, captures, "PS43-GENERIC")
+
+        # Only the custom PPD queue is migrated. Never re-add it after cloning.
+        driver, digest = prepare_queue(baseline, original)
         with server(baseline, original, 1001, gid) as (cid, port):
-            check_backend(cid, baseline)
-            seed_queue(cid, port, driver, digest, listener)
-            direct_error = None
-            try:
-                direct_socket(cid)
-            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
-                direct_error = exc
-                print("Direct control failed. Still checking the original queue.", exc)
-            try:
-                print_job(cid, port, captures, "PS43-BASELINE")
-            except (RuntimeError, TimeoutError):
-                print("Baseline queue failed. Tracing a fresh queue for evidence only.")
-                try:
-                    trace_queue(baseline, gid)
-                except Exception as exc:
-                    print("Diagnostic queue also failed", exc)
-                raise
-            if direct_error is not None:
-                raise direct_error
+            add_queue(cid, port, driver, uri)
+            check_queue(port, "before", change=True)
+            verify_ppd(cid, digest)
+            print_job(cid, port, captures, "PS43-BASELINE")
         manifest = helper(baseline, original, INVENTORY, root=True)
         print("Stopped baseline\n" + manifest)
         trial = clone(stack, baseline, original, manifest)
