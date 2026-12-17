@@ -10,7 +10,7 @@ permissions:
 jobs:
   validate:
     if: github.repository == 'AdeshDeshmukh/ps-printer-app'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
       run:
@@ -41,6 +41,26 @@ jobs:
               echo "- $src: $(git -C "$src" rev-parse HEAD)"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out only the fork diagnostics
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostics
+          sparse-checkout: |
+            scripts/validate-postscript-migration.py
+            scripts/validate-postscript-quadlet.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Generate and check both user Quadlets without installing them
+        timeout-minutes: 3
+        run: |
+          test "$(git -C diagnostics rev-parse HEAD)" = "$GITHUB_SHA"
+          podman --version
+          systemctl --version
+          python3 -u diagnostics/scripts/validate-postscript-quadlet.py generate
+          echo '- Both generated user units passed the command checks.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build the candidate and check two HTTP connections
         id: candidate
@@ -314,16 +334,6 @@ jobs:
           mounted_probe "$CANDIDATE" 1000 upgrade "${volumes[copy_data]}" "${volumes[copy_spool]}"
           echo '- Unchanged copies reproduced three denials. Migrated directories passed for both users.' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Check out only the fork migration diagnostics
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: diagnostics
-          sparse-checkout: |
-            scripts/validate-postscript-migration.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
       - name: Verify native socket printing, queue migration, restart and rollback
         timeout-minutes: 12
         env:
@@ -339,7 +349,54 @@ jobs:
           echo '- Native socket delivered the built-in Generic control and the custom PPD baseline.' >> "$GITHUB_STEP_SUMMARY"
           echo '- Verified the drained spool, saved location, PPD and print delivery after restart and rollback.' >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Check runner prerequisites for rootless Podman
+        timeout-minutes: 3
+        run: |
+          test "$(id -u)" -ne 0
+          echo "Runner UID $(id -u), GID $(id -g)"
+          if [[ $(id -u) == 1001 ]]; then
+            echo "::notice::Runner matches the image UID. Keep the separate UID 1000 Docker controls."
+          fi
+          for map in /etc/subuid /etc/subgid; do
+            if ! awk -F: -v name="$(id -un)" -v uid="$(id -u)" '($1 == name || $1 == uid) && $3 > 0 {ok=1} END {exit !ok}' "$map"; then
+              echo "::error::Runner lacks a subordinate ID range in $map"
+              exit 1
+            fi
+          done
+          command -v newuidmap
+          command -v newgidmap
+          podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}}' | grep -Fx 'true v2'
+          df -h "$RUNNER_TEMP"
+          for unit in "user@$(id -u).service" avahi-daemon.service; do
+            echo "Host context only: $unit"
+            systemctl is-active "$unit" || echo 'Inactive or unavailable'
+          done
+
+      - name: Transfer the tested Docker image into rootless Podman
+        timeout-minutes: 8
+        env:
+          CANDIDATE: ${{ steps.candidate.outputs.image-id }}
+        run: |
+          test "$(docker image inspect --format '{{.Id}}' ps-printer-app:candidate)" = "$CANDIDATE"
+          archive=$(mktemp "$RUNNER_TEMP/ps43.XXXXXXXX")
+          trap 'rm -f "$archive"' EXIT
+          docker image save --output "$archive" ps-printer-app:candidate
+          # Docker may report a manifest digest. Podman identifies the image by config digest.
+          config=$(tar -xOf "$archive" manifest.json | jq -er 'select(length == 1) | .[0].Config')
+          digest=$(tar -xOf "$archive" -- "$config" | sha256sum | cut -d' ' -f1)
+          podman load --input "$archive"
+          actual=$(podman image inspect --format '{{.Id}}' "$digest")
+          test "${actual#sha256:}" = "$digest"
+          echo "PODMAN_IMAGE_ID=sha256:$digest" >> "$GITHUB_ENV"
+          echo "- Docker $CANDIDATE, imported config sha256:$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check rootless printing before and after container recreation
+        timeout-minutes: 12
+        run: |
+          python3 -u diagnostics/scripts/validate-postscript-quadlet.py runtime
+          echo '- Two marked pages delivered with one saved queue on fresh Podman volumes.' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Record scope
         if: always()
         run: |
-          echo 'Docker only. Quadlet, Avahi, host policy and LAN printing need separate Linux tests.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Scope includes Docker, direct Podman and Quadlet generation. A live user service, Avahi, LAN discovery and host policy still need deployment tests.' >> "$GITHUB_STEP_SUMMARY"
