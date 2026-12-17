@@ -11,13 +11,14 @@ import subprocess
 import sys
 import tempfile
 import time
-import traceback
 
 APP = "ps-printer-app"
 QUEUE = "ps43persist"
 DATA = f"/var/lib/{APP}"
 SPOOL = f"/var/spool/{APP}"
 RUNTIME = f"/var/run/{APP}"
+# Use the same tmpfs for the generated command check and both direct Podman launches.
+RUNTIME_TMPFS = f"{RUNTIME}:rw,U,mode=0700"
 USB = "/dev/bus/usb"
 BUS = "/run/dbus/system_bus_socket"
 
@@ -54,7 +55,7 @@ def validate_unit(output, label, usb_present):
         "--userns": ["keep-id"] if candidate else [],
         "--user": ["%U:%G"] if candidate else [],
         "--group-add": ["lp"] if candidate else [],
-        "--tmpfs": [RUNTIME] if candidate else [],
+        "--tmpfs": [RUNTIME_TMPFS] if candidate else [],
         "--device": [f"{USB}:{USB}:rwm"] if usb_present or not candidate else [],
     }
     for key, wanted in expected.items():
@@ -205,8 +206,7 @@ id
 test "$(id -u)" = "$1" && test "$(id -g)" = "$2" || exit 1
 id -Gn | grep -qw lp
 owner=$1:$2
-variant=$3
-shift 3
+shift 2
 runtime=$(readlink -f "$1")
 echo "workdir=$(pwd -P) runtime=$runtime"
 test "$(pwd -P)" = "$runtime"
@@ -220,20 +220,11 @@ done < /proc/self/mountinfo
 fs=$(stat -f -c %T "$runtime")
 echo "runtime filesystem=$fs mount=$mount"
 failed=0
-case "$variant" in
-    bare|owned)
-        if [ "$mount" = none ] || [ "$fs" != tmpfs ]; then
-            echo "Expected a tmpfs at $runtime"
-            failed=1
-        fi ;;
-    omitted)
-        if [ "$mount" != none ]; then
-            echo "Unexpected mount at $runtime"
-            failed=1
-        fi ;;
-    *) exit 2 ;;
-esac
-if [ "$variant" = owned ] && [ "$(stat -c '%u:%g %a' "$runtime")" != "$owner 700" ]; then
+if [ "$mount" = none ] || [ "$fs" != tmpfs ]; then
+    echo "Expected a tmpfs at $runtime"
+    failed=1
+fi
+if [ "$(stat -c '%u:%g %a' "$runtime")" != "$owner 700" ]; then
     echo "Expected $owner mode 700"
     failed=1
 fi
@@ -254,35 +245,7 @@ def runtime(image):
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "Expected candidate image ID")
     uid, gid = os.getuid(), os.getgid()
     require(uid != 0, "Must run rootless")
-    # Podman 4.9 turns U into uid/gid for tmpfs. Never apply it to persistent volumes.
-    variants = {
-        "bare": ["--tmpfs", RUNTIME],
-        "omitted": [],
-        "owned": ["--tmpfs", f"{RUNTIME}:rw,U,mode=0700"],
-    }
-    failures = []
-    for name, options in variants.items():
-        print(f"::group::Runtime {name} {options}")
-        try:
-            trial(image, uid, gid, name, options)
-        except Exception as exc:
-            traceback.print_exc()
-            failures.append(name)
-            result = f"FAIL ({type(exc).__name__}, see log)"
-        else:
-            result = "PASS (writes and both deliveries with one saved queue)"
-        finally:
-            print("::endgroup::")
-        line = f"- Runtime {name} — {result}"
-        print(line)
-        if summary := os.getenv("GITHUB_STEP_SUMMARY"):
-            with open(summary, "a", encoding="utf-8") as out:
-                print(line, file=out)
-    require(not failures, f"Failed runtime configurations: {', '.join(failures)}")
-
-
-def trial(image, uid, gid, name, options):
-    # Only the two launches within a trial share storage.
+    print(f"Testing rootless Podman with --tmpfs {RUNTIME_TMPFS}")
     with ExitStack() as stack:
         mounts = []
         for dest in (DATA, SPOOL):
@@ -306,7 +269,8 @@ def trial(image, uid, gid, name, options):
                 "--user",
                 f"{uid}:{gid}",
                 "--group-add=lp",
-                *options,
+                "--tmpfs",
+                RUNTIME_TMPFS,
                 *mounts,
                 image[7:],
                 "-o",
@@ -330,7 +294,6 @@ def trial(image, uid, gid, name, options):
                         "sh",
                         str(uid),
                         str(gid),
-                        name,
                         RUNTIME,
                         DATA,
                         DATA + "/ppd",

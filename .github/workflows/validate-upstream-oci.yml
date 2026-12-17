@@ -19,7 +19,7 @@ jobs:
       - name: Check out the packaging candidate
         uses: actions/checkout@v4
         with:
-          ref: 00d835b5e314316dc18951aa6a6dcb1d631ae04f
+          ref: a0a0a1667b97dd866c52ac96535da4c946b17dde
           path: candidate
           persist-credentials: false
 
@@ -32,7 +32,7 @@ jobs:
 
       - name: Verify both revisions before building
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = 00d835b5e314316dc18951aa6a6dcb1d631ae04f
+          test "$(git -C candidate rev-parse HEAD)" = a0a0a1667b97dd866c52ac96535da4c946b17dde
           test "$(git -C baseline rev-parse HEAD)" = 5618b62697d5a72e2931d9720102f090079eb30c
           {
             echo "Workflow commit: $GITHUB_SHA"
@@ -390,9 +390,11 @@ jobs:
           echo "PODMAN_IMAGE_ID=sha256:$digest" >> "$GITHUB_ENV"
           echo "- Docker $CANDIDATE, imported config sha256:$digest" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Compare bare, omitted and user-owned runtime mounts in rootless Podman
-        timeout-minutes: 25
-        run: python3 -u diagnostics/scripts/validate-postscript-quadlet.py runtime
+      - name: Verify rootless Podman writes and printing across container recreation
+        timeout-minutes: 12
+        run: |
+          python3 -u diagnostics/scripts/validate-postscript-quadlet.py runtime
+          echo '- Rootless Podman verified the user-owned tmpfs and delivered both pages through one saved queue.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record scope
         if: always()
