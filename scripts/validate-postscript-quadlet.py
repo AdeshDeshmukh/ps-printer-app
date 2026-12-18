@@ -16,7 +16,7 @@ APP = "ps-printer-app"
 QUEUE = "ps43persist"
 DATA = f"/var/lib/{APP}"
 SPOOL = f"/var/spool/{APP}"
-RUNTIME = f"/var/run/{APP}"
+RUNTIME = f"/run/{APP}"
 # Use the same tmpfs for the generated command check and both direct Podman launches.
 RUNTIME_TMPFS = f"{RUNTIME}:rw,U,mode=0700"
 USB = "/dev/bus/usb"
@@ -61,7 +61,12 @@ def validate_unit(output, label, usb_present):
     for key, wanted in expected.items():
         require(values(key) == wanted, f"Unexpected {key} in generated command")
     require([v.lower() for v in values("--cap-drop")] == ["all"], "Missing capability drop")
-    mounts = [f"{BUS}:{BUS}:ro", f"{APP}-data:{DATA}", f"{APP}-spool:{SPOOL}"]
+    ownership = ":U" if candidate else ""
+    mounts = [
+        f"{BUS}:{BUS}:ro",
+        f"{APP}-data:{DATA}{ownership}",
+        f"{APP}-spool:{SPOOL}{ownership}",
+    ]
     require(sorted(values("-v", "--volume")) == sorted(mounts), "Unexpected service mounts")
     timeout = "infinity" if candidate else "60s"
     require(f"TimeoutStartSec={timeout}" in service[1].splitlines(), "Wrong timeout")
@@ -252,7 +257,7 @@ def runtime(image):
             volume = podman("volume", "create")
             require(re.fullmatch("[a-f0-9]{64}", volume), "Expected anonymous volume")
             stack.callback(podman, "volume", "rm", volume)
-            mounts.extend(["-v", f"{volume}:{dest}"])
+            mounts.extend(["-v", f"{volume}:{dest}:U"])
         sink = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
         with socket.create_server(("127.0.0.1", 0)) as reservation:
             port = reservation.getsockname()[1]
@@ -282,6 +287,13 @@ def runtime(image):
             try:
                 actual = podman("inspect", "-f", "{{.Image}}", cid).removeprefix("sha256:")
                 require(actual == image[7:], "Unexpected image in Podman")
+                tmpfs = podman(
+                    "inspect",
+                    "-f",
+                    "{{range $path, $options := .HostConfig.Tmpfs}}{{$path}}{{end}}",
+                    cid,
+                )
+                require(tmpfs == RUNTIME, "Inspect is missing the canonical runtime tmpfs")
                 wait_ready(port)
                 print(f"{marker} HTTP 200 after {time.monotonic() - start:.1f}s")
                 print(

@@ -19,11 +19,11 @@ jobs:
       - name: Check out the packaging candidate
         uses: actions/checkout@v4
         with:
-          ref: a0a0a1667b97dd866c52ac96535da4c946b17dde
+          ref: 2c64cbbaed271c891f6c037023019b3b03dbed86
           path: candidate
           persist-credentials: false
 
-      - name: Check out the unchanged PR head for comparison
+      - name: Check out the older deployment for migration comparison
         uses: actions/checkout@v4
         with:
           ref: 5618b62697d5a72e2931d9720102f090079eb30c
@@ -32,7 +32,7 @@ jobs:
 
       - name: Verify both revisions before building
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = a0a0a1667b97dd866c52ac96535da4c946b17dde
+          test "$(git -C candidate rev-parse HEAD)" = 2c64cbbaed271c891f6c037023019b3b03dbed86
           test "$(git -C baseline rev-parse HEAD)" = 5618b62697d5a72e2931d9720102f090079eb30c
           {
             echo "Workflow commit: $GITHUB_SHA"
@@ -97,7 +97,7 @@ jobs:
           # Log layer differences so dependency drift remains visible.
           diff -u baseline.layers candidate.layers || test "$?" -eq 1
 
-      - name: Check HP and Foomatic drivers as both users
+      - name: Check HP and Foomatic drivers and the web test-page resource
         env:
           IMAGE_ID: ${{ steps.candidate.outputs.image-id }}
         run: |
@@ -107,6 +107,11 @@ jobs:
             if [[ $uid == 1000 ]]; then
               args+=(--user 1000:1000 --group-add lp)
             fi
+            docker run "${args[@]}" --network none --entrypoint /bin/sh "$IMAGE_ID" -ec '
+              page=/usr/share/ps-printer-app/testpage.pdf
+              test -r "$page"
+              test "$(head -c 5 "$page")" = "%PDF-"
+            '
             docker run "${args[@]}" "$IMAGE_ID" drivers > drivers.txt
             grep -Ei 'laserjet.*e[ _-]*78528' drivers.txt
             grep -Ei 'page[ _-]*wide.*4600' drivers.txt

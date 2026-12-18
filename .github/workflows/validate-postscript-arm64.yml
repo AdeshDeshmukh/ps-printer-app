@@ -1,4 +1,4 @@
-name: Validate PostScript ARM64 images for the Lima trial
+name: Validate PostScript ARM64 deployment images in the fork
 
 on:
   push:
@@ -22,7 +22,7 @@ jobs:
           - role: baseline
             revision: 5618b62697d5a72e2931d9720102f090079eb30c
           - role: candidate
-            revision: a0a0a1667b97dd866c52ac96535da4c946b17dde
+            revision: 2c64cbbaed271c891f6c037023019b3b03dbed86
     defaults:
       run:
         shell: bash
@@ -71,6 +71,17 @@ jobs:
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$TAG")" = linux/arm64
           docker run --rm --network none --cap-drop=ALL "$IMAGE_ID" drivers > drivers.txt
           awk '$1 == "generic--postscript-printer--en" {print; n++} END {exit n != 1}' drivers.txt
+
+      - name: Check the packaged web test-page resource
+        if: matrix.role == 'candidate'
+        env:
+          IMAGE_ID: ${{ steps.smoke.outputs.image-id }}
+        run: |
+          docker run --rm --network none --cap-drop=ALL --entrypoint /bin/sh "$IMAGE_ID" -ec '
+            page=/usr/share/ps-printer-app/testpage.pdf
+            test -r "$page"
+            test "$(head -c 5 "$page")" = "%PDF-"
+          '
 
       - name: Verify a rootless import and bundle the exact Quadlet
         env:
