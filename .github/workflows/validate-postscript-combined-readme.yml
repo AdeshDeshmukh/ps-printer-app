@@ -1,0 +1,195 @@
+name: PostScript combined README validation
+
+on:
+  push:
+    branches: [test/postscript-combined-readme-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.repository == 'AdeshDeshmukh/ps-printer-app' && github.ref == 'refs/heads/test/postscript-combined-readme-ci'
+    name: PostScript / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            machine: aarch64
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE: 0436389ff529c1f20c5ff1fe2c88869caaba84db
+      EXPECTED_TREE: 6aab0e43c7cd0b359f25fd97d341943bdf040f8e
+      TAG: ps-printer-app:test
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
+
+    steps:
+      - name: Check out the fork test commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          path: control
+          persist-credentials: false
+
+      - name: Verify the candidate and export the source
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ps-results"
+          mkdir -p "$out"
+          test "$(uname -sm)" = "Linux $MACHINE"
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C control show -s --format=%P HEAD)" = "$CANDIDATE"
+          test "$(git -C control rev-parse "$CANDIDATE^{tree}")" = "$EXPECTED_TREE"
+          changes=$(git -C control diff --no-renames --name-status "$CANDIDATE" HEAD)
+          test "$changes" = "$(printf 'A\t%s' .github/workflows/validate-postscript-combined-readme.yml)"
+          printf '%s\n' "$CANDIDATE" | tee "$out/revision.txt"
+          printf '%s\n' "$EXPECTED_TREE" | tee "$out/tree.txt"
+          mkdir source
+          git -C control archive "$CANDIDATE" | tar -xf - -C source
+          sha256sum -c - <<'CHECKSUMS'
+          b7f1a0c4aa1b9fb5fea93bf042110bd5c57b905384c58bfec034e1072654f8ac  source/Containerfile
+          f89dba4441892202d0a0eb4d3e20f71b2a4601327fef3ab637616c21824bd315  source/README.md
+          CHECKSUMS
+
+      - name: Build the candidate and check two separate HTTP connections
+        id: oci
+        uses: OpenPrinting/pappl-retrofit/.github/actions/oci-build-smoke@b1e4a4e72a52506ba94b42a09f157d2596f5b328
+        with:
+          context: source
+          image-tag: ${{ env.TAG }}
+          hostname: ps-smoke
+
+      - name: Verify the loaded image and list its drivers
+        id: inventory
+        env:
+          IMAGE_ID: ${{ steps.oci.outputs.image-id }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ps-results"
+          test -n "$IMAGE_ID"
+          test "$(docker image inspect --format '{{.Id}}' "$TAG")" = "$IMAGE_ID"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE_ID")" = "linux/$ARCH"
+          printf '%s %s\n' "$ARCH" "$IMAGE_ID" | tee "$out/image.txt"
+          docker run --rm --network none --cap-drop=ALL "$IMAGE_ID" drivers > "$out/drivers.txt"
+
+      - name: Verify HP PostScript drivers and hpps
+        env:
+          IMAGE_ID: ${{ steps.oci.outputs.image-id }}
+        run: |
+          set -euo pipefail
+          drivers="$RUNNER_TEMP/ps-results/drivers.txt"
+          grep -Ei 'laserjet.*e[ _-]*78528' "$drivers"
+          grep -Ei 'page[ _-]*wide.*4600' "$drivers"
+          grep -Ei 'design[ _-]*jet.*t[ _-]*1300.*(postscript|ps)' "$drivers"
+          docker run --rm --network none --cap-drop=ALL -i --entrypoint /bin/sh "$IMAGE_ID" -es <<'CHECK' \
+            2>&1 | tee "$RUNNER_TEMP/ps-results/hpps.log"
+          filter=/usr/lib/ps-printer-app/filter/hpps
+          test "$(id -u)" -eq 1001
+          test "$(id -gn)" = lp
+          test -x "$filter"
+          libraries=$(ldd "$filter")
+          printf '%s\n' "$libraries"
+          printf '%s\n' "$libraries" | grep -F 'libcups.so.2 => /'
+          if printf '%s\n' "$libraries" | grep -F 'not found'; then
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          trap 'rm -f "$work/input.ps" "$work/output.ps" && rmdir "$work"' EXIT
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-HPPS-SMOKE) show
+          showpage
+          %%EOF
+          POSTSCRIPT
+          export PPD=/usr/share/ppd/hplip-ps/hp-color_laserjet_mfp_e78528-ps.ppd
+          "$filter" 1 test-user test-job 1 \
+            'PageSize=A4 HPPinPrnt=True HPFIDigit=1 HPSEDigit=0 HPTHDigit=4 HPFTDigit=2' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-HPPS-SMOKE' "$work/output.ps"
+          grep -aF '@PJL SET HOLDTYPE=PRIVATE' "$work/output.ps"
+          grep -aF '@PJL SET HOLDKEY=1042' "$work/output.ps"
+          CHECK
+
+      - name: Verify Foomatic PostScript models and filter
+        if: ${{ !cancelled() && steps.inventory.outcome == 'success' }}
+        env:
+          IMAGE_ID: ${{ steps.oci.outputs.image-id }}
+        run: |
+          set -euo pipefail
+          drivers="$RUNNER_TEMP/ps-results/drivers.txt"
+          awk 'NF && seen[$1]++ { print "Duplicate driver ID:", $1; duplicate=1 }
+               END { exit duplicate }' "$drivers"
+          for model in \
+            'oki.*b[ _-]*430([^[:alnum:]]|$)' \
+            'oki.*b[ _-]*440([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*321([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*331([^[:alnum:]]|$)' \
+            'oki.*c[ _-]*531([^[:alnum:]]|$)' \
+            'nrg[^;]*;mdl:im[ _-]*370;' \
+            'nrg[^;]*;mdl:im[ _-]*460;' \
+            'ricoh[^;]*;mdl:im[ _-]*370;' \
+            'ricoh.*im[ _-]*370[ _-]*f[ _-]*jpn' \
+            'ricoh[^;]*;mdl:im[ _-]*460;' \
+            'ricoh[^;]*;mdl:im[ _-]*460[ _-]*ftl;' \
+            'ricoh.*im[ _-]*460[ _-]*f[ _-]*jpn' \
+            'generic[ _-]+ps[ _-]+printer'; do
+            if ! grep -Ei "$model" "$drivers"; then
+              printf 'Missing expected Foomatic model: %s\n' "$model" >&2
+              exit 1
+            fi
+          done
+
+          docker run --rm --network none --cap-drop=ALL -i --entrypoint /bin/sh "$IMAGE_ID" -es <<'CHECK' \
+            2>&1 | tee "$RUNNER_TEMP/ps-results/foomatic.log"
+          ppds=/usr/share/ppd/foomatic-supplement
+          filter=/usr/lib/ps-printer-app/filter/foomatic-rip
+          test "$(id -u)" -eq 1001
+          test "$(id -gn)" = lp
+          test -x "$filter"
+          test "$(find "$ppds" -type f -name '*.ppd' | wc -l)" -eq 13
+          export PPD="$ppds/Ricoh/PS/Generic_PS_Printer.ppd"
+          for option in StapleLocation RIPunch Booklet LockedPrintPassword; do
+            grep -F "*OpenUI *$option/" "$PPD"
+          done
+
+          work=$(mktemp -d)
+          trap 'rm -f "$work/input.ps" "$work/output.ps" && rmdir "$work"' EXIT
+          cat > "$work/input.ps" <<'POSTSCRIPT'
+          %!PS-Adobe-3.0
+          %%Pages: 1
+          %%EndComments
+          %%Page: 1 1
+          /Helvetica findfont 12 scalefont setfont
+          72 720 moveto (PS43-FOOMATIC-SMOKE) show
+          showpage
+          %%Trailer
+          %%EOF
+          POSTSCRIPT
+          "$filter" 1 test-user ps43-foomatic-test 1 'PageSize=A4' \
+            "$work/input.ps" > "$work/output.ps"
+          grep -aF 'PS43-FOOMATIC-SMOKE' "$work/output.ps"
+          grep -aF '%%Title: (ps43-foomatic-test)' "$work/output.ps"
+          CHECK
+
+      - name: Retain per-architecture evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ps-0436389-${{ matrix.arch }}
+          path: ${{ runner.temp }}/ps-results/
+          retention-days: 7
+          if-no-files-found: warn
