@@ -1,4 +1,4 @@
-FROM fedora:41 AS builder
+FROM fedora:45 AS builder
 
 RUN dnf install -y 'dnf-command(builddep)' \
     && dnf --enablerepo=\*source* builddep -y libcupsfilters libppd \
@@ -124,7 +124,7 @@ COPY . /build/ps-printer-app
 WORKDIR /build/ps-printer-app
 RUN make -j$(nproc) && make install DESTDIR=/build/rootfs
 
-FROM quay.io/fedora/fedora-minimal:41
+FROM quay.io/fedora/fedora-minimal:45
 
 RUN microdnf install -y \
     cups \
