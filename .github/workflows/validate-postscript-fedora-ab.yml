@@ -1,0 +1,89 @@
+name: PostScript Fedora 41 and 45 comparison
+
+on:
+  push:
+    branches: [test/postscript-fedora-ab-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'AdeshDeshmukh/ps-printer-app' && github.ref == 'refs/heads/test/postscript-fedora-ab-ci'
+    name: PostScript AMD64 / Fedora ${{ matrix.fedora }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: [41, 45]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE: b37112d21cad7b063c9ea947da195613faf88283
+      EXPECTED_TREE: 073699534c7c63baeecfe7b376cbefe2ff936344
+      CONTROL: 6f764f37cb1bfd8f112edd9dd2dee99b6f5368be
+      FEDORA: ${{ matrix.fedora }}
+
+    steps:
+      - name: Check out the fork test commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          path: control
+          persist-credentials: false
+
+      - name: Prepare both recipes from the exact candidate
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = 'Linux x86_64'
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C control show -s --format=%P HEAD)" = "$CONTROL"
+          test "$(git -C control show -s --format=%P "$CONTROL")" = "$CANDIDATE"
+          test "$(git -C control rev-parse "$CANDIDATE^{tree}")" = "$EXPECTED_TREE"
+          mkdir source "$RUNNER_TEMP/ps-results"
+          git -C control archive "$CANDIDATE" | tar -xf - -C source
+          printf '%s\n' "$CANDIDATE" "$EXPECTED_TREE" > "$RUNNER_TEMP/ps-results/source.txt"
+          python3 control/.github/scripts/prepare-postscript-fedora-comparison.py
+          bash -n foomatic.sh
+          cp Containerfile.41 Containerfile.45 foomatic.sh "$RUNNER_TEMP/ps-results/"
+
+      - name: Build the candidate for AMD64
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ps-results"
+          tag="ps-printer-app:fedora-$FEDORA-test"
+          docker buildx build --platform linux/amd64 --pull --no-cache --load --progress plain \
+            --file "Containerfile.$FEDORA" --tag "$tag" source 2>&1 | tee "$out/build.log"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$tag")" = linux/amd64
+          image_id=$(docker image inspect --format '{{.Id}}' "$tag")
+          printf '%s\n' "$image_id" | tee "$out/image.txt"
+          printf 'IMAGE_ID=%s\n' "$image_id" >> "$GITHUB_ENV"
+
+      - name: Record installed filter, PPD, and driver list
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ps-results"
+          docker run --rm --network none --cap-drop ALL "$IMAGE_ID" drivers > "$out/drivers.txt"
+          docker run --rm --network none --cap-drop ALL -i --entrypoint /bin/sh "$IMAGE_ID" -es <<'METADATA' > "$out/filter-metadata.txt"
+          uname -m
+          cat /etc/fedora-release
+          filter=$(readlink -f /usr/lib/ps-printer-app/filter/foomatic-rip)
+          printf '%s\n' "$filter"
+          rpm -qf "$filter" || true
+          rpm -q cups cups-filters foomatic-db foomatic-db-ppds libppd
+          sha256sum /usr/share/ppd/foomatic-supplement/Ricoh/PS/Generic_PS_Printer.ppd
+          METADATA
+
+      - name: Run the original Foomatic check
+        run: bash foomatic.sh
+
+      - name: Retain the build and filter evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ps-fedora-${{ matrix.fedora }}-amd64-comparison
+          path: ${{ runner.temp }}/ps-results/
+          retention-days: 7
+          if-no-files-found: warn
